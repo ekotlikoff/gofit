@@ -2,12 +2,14 @@ package server
 
 import (
 	"encoding/json"
-	"io/ioutil"
+	"io"
 	"log"
 	"net/http"
 
 	"github.com/ekotlikoff/gofit/internal/model"
 )
+
+const maxWorkoutBodyBytes = 4096
 
 type UserSession struct {
 	Username      string        `json:"username"`
@@ -23,13 +25,13 @@ func GetUser(username string) UserSession {
 
 // SetQuiet logging
 func SetQuiet() {
-	log.SetOutput(ioutil.Discard)
+	log.SetOutput(io.Discard)
 }
 
 func makeWorkoutUpdateHandler() http.Handler {
 	handler := func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
-		case "POST":
+		case http.MethodPost:
 			session := GetSession(w, r)
 			if session == nil {
 				return
@@ -40,8 +42,7 @@ func makeWorkoutUpdateHandler() http.Handler {
 			}
 			session.Workout.Done++
 		default:
-			w.WriteHeader(http.StatusBadRequest)
-
+			w.WriteHeader(http.StatusMethodNotAllowed)
 		}
 	}
 	return http.HandlerFunc(handler)
@@ -50,17 +51,19 @@ func makeWorkoutUpdateHandler() http.Handler {
 func makeFetchWorkoutHandler() http.Handler {
 	handler := func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
-		case "POST":
+		case http.MethodPost:
 			session := GetSession(w, r)
 			if session == nil {
 				return
 			}
+			r.Body = http.MaxBytesReader(w, r.Body, maxWorkoutBodyBytes)
 			var workoutDay string
-			err := json.NewDecoder(r.Body).Decode(&workoutDay)
-			if err != nil {
-				log.Println("ERROR parsing workout body")
+			if err := json.NewDecoder(r.Body).Decode(&workoutDay); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
 			}
 			workout := model.MakeWorkout()
+			w.Header().Set("Content-Type", "application/json")
 			if err := json.NewEncoder(w).Encode(workout); err != nil {
 				w.WriteHeader(http.StatusInternalServerError)
 				return
@@ -69,8 +72,9 @@ func makeFetchWorkoutHandler() http.Handler {
 			session.DoneForTheDay = false
 			session.WorkoutDay = workoutDay
 		default:
-			w.WriteHeader(http.StatusBadRequest)
+			w.WriteHeader(http.StatusMethodNotAllowed)
 		}
 	}
 	return http.HandlerFunc(handler)
 }
+
