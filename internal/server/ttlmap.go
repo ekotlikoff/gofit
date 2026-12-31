@@ -8,6 +8,8 @@ import (
 	"time"
 )
 
+const maxSessionEntries = 10000
+
 type item struct {
 	value      *UserSession
 	lastAccess int64
@@ -23,8 +25,9 @@ type TTLMap struct {
 func NewTTLMap(ln int, maxTTL int, gcFrequencySecs int) (m *TTLMap) {
 	m = &TTLMap{m: make(map[string]*item, ln)}
 	go func() {
-		gcFrequency := time.Tick(time.Second * time.Duration(gcFrequencySecs))
-		for now := range gcFrequency {
+		ticker := time.NewTicker(time.Second * time.Duration(gcFrequencySecs))
+		defer ticker.Stop()
+		for now := range ticker.C {
 			m.l.Lock()
 			for k, v := range m.m {
 				if now.Unix()-v.lastAccess > int64(maxTTL) {
@@ -47,46 +50,47 @@ func (m *TTLMap) Len() int {
 // Put puts key k and value v
 func (m *TTLMap) Put(k string, v *UserSession) error {
 	m.l.Lock()
-	_, ok := m.m[k]
-	var it *item
-	if !ok {
-		it = &item{value: v}
-		m.m[k] = it
-	} else {
-		return errors.New("failed to put key: " + k + ", value: " + v.Username)
+	defer m.l.Unlock()
+	if len(m.m) >= maxSessionEntries {
+		return errors.New("session cache capacity reached")
 	}
-	it.lastAccess = time.Now().Unix()
-	m.l.Unlock()
+	if _, ok := m.m[k]; ok {
+		return errors.New("session key already exists")
+	}
+	m.m[k] = &item{
+		value:      v,
+		lastAccess: time.Now().Unix(),
+	}
 	return nil
 }
 
 // Get gets value for key k
 func (m *TTLMap) Get(k string) (v *UserSession, err error) {
 	m.l.Lock()
+	defer m.l.Unlock()
 	if it, ok := m.m[k]; ok {
 		v = it.value
 		it.lastAccess = time.Now().Unix()
 	} else {
 		err = errors.New("failed to get")
 	}
-	m.l.Unlock()
 	return
-
 }
 
 // Refresh updates the key k to newk
 func (m *TTLMap) Refresh(k, newk string) error {
 	m.l.Lock()
+	defer m.l.Unlock()
 	it, ok := m.m[k]
-	if ok {
-		it.lastAccess = time.Now().Unix()
-	}
-	if _, newok := m.m[newk]; !newok && ok {
-		m.m[newk] = it
-		delete(m.m, k)
-	} else {
+	if !ok {
 		return errors.New("failed to refresh key")
 	}
-	m.l.Unlock()
+	if _, newok := m.m[newk]; newok {
+		return errors.New("failed to refresh key")
+	}
+	it.lastAccess = time.Now().Unix()
+	m.m[newk] = it
+	delete(m.m, k)
 	return nil
 }
+

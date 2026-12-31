@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"log"
 	"net/http"
 	"net/url"
@@ -19,6 +20,7 @@ const (
 	acceptableRequestPeriodMS   = 100
 	maxBurstOfRequests          = 10
 	maxTimeToWaitForRateLimiter = 2 * time.Second
+	maxAuthBodyBytes            = 4096
 )
 
 var (
@@ -112,19 +114,40 @@ func (gw *Server) Serve() {
 		panic("Invalid base path")
 	}
 
-	middleware := func(handler http.Handler) http.HandlerFunc {
-		return prometheusMiddleware(rateLimiterMiddleware(handler))
+	webpageFS, err := fs.Sub(static.WebpageStaticFS, "webpage")
+	if err != nil {
+		log.Fatal(err)
 	}
-	mux.Handle(bp+"/", middleware(http.HandlerFunc(gw.handleWebRoot)))
-	mux.Handle(bp+"/register", middleware(http.HandlerFunc(Register)))
-	mux.Handle(bp+"/session", middleware(http.HandlerFunc(Session)))
-	mux.Handle(bp+"/workout", middleware(makeFetchWorkoutHandler()))
-	mux.Handle(bp+"/workoutUpdate", middleware(makeWorkoutUpdateHandler()))
+	fileServer := http.FileServer(http.FS(webpageFS))
+	if bp != "" {
+		fileServer = http.StripPrefix(bp, fileServer)
+	}
+
+	middleware := func(routeLabel string, handler http.Handler) http.HandlerFunc {
+		return prometheusMiddleware(routeLabel, rateLimiterMiddleware(handler))
+	}
+	mux.Handle(bp+"/", middleware(bp+"/", fileServer))
+	mux.Handle(bp+"/register", middleware(bp+"/register", http.HandlerFunc(Register)))
+	mux.Handle(bp+"/session", middleware(bp+"/session", http.HandlerFunc(Session)))
+	mux.Handle(bp+"/workout", middleware(bp+"/workout", makeFetchWorkoutHandler()))
+	mux.Handle(bp+"/workoutUpdate", middleware(bp+"/workoutUpdate", makeWorkoutUpdateHandler()))
 	// Prometheus metrics endpoint
-	mux.Handle(bp+"/metrics", middleware(
-		promhttp.Handler()))
-	log.Println("Server server listening on port", gw.Port, "...")
-	http.ListenAndServe(":"+strconv.Itoa(gw.Port), mux)
+	mux.Handle(bp+"/metrics", middleware(bp+"/metrics", promhttp.Handler()))
+
+	addr := "127.0.0.1:" + strconv.Itoa(gw.Port)
+	log.Println("Server listening on", addr, "...")
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Printf("gofit server error: %v", err)
+	}
 	close(cleanupChan)
 }
 
@@ -145,36 +168,25 @@ func setupRateLimiter(cleanupChan chan struct{}) {
 	}()
 }
 
-func (gw *Server) handleWebRoot(w http.ResponseWriter, r *http.Request) {
-	bp := gw.BasePath
-	if len(bp) > 0 && len(r.URL.Path) > len(bp) && r.URL.Path[0:len(bp)] == bp {
-		r.URL.Path = "/webpage" + r.URL.Path[len(bp):]
-	} else {
-		r.URL.Path = "/webpage" + r.URL.Path // This is a hack to get the embedded path
-	}
-	http.FileServer(http.FS(static.WebpageStaticFS)).ServeHTTP(w, r)
-}
-
 // Register a new user, credit to https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html
 func Register(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodGet {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxAuthBodyBytes)
+	var creds Credentials
+	if err := json.NewDecoder(r.Body).Decode(&creds); err != nil {
+		log.Println("Bad registration request")
 		w.WriteHeader(http.StatusBadRequest)
 		return
-	} else if r.Method == http.MethodPost {
-		var creds Credentials
-		err := json.NewDecoder(r.Body).Decode(&creds)
-		if err != nil {
-			log.Println("Bad request", err)
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		if err := hashAndStore(creds); err != nil {
-			log.Println("Bad request", err)
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		newSession(w, r, creds)
 	}
+	if err := hashAndStore(creds); err != nil {
+		log.Println("Registration rejected:", err)
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	newSession(w, r, creds)
 }
 
 // Session credit to https://www.sohamkamani.com/blog/2018/03/25/golang-session-authentication/
@@ -182,24 +194,21 @@ func Session(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		getSession(w, r)
 	} else if r.Method == http.MethodPost {
+		r.Body = http.MaxBytesReader(w, r.Body, maxAuthBodyBytes)
 		var creds Credentials
-		err := json.NewDecoder(r.Body).Decode(&creds)
-		if err != nil {
-			log.Println("Bad request", err)
+		if err := json.NewDecoder(r.Body).Decode(&creds); err != nil {
+			log.Println("Bad session request")
 			w.WriteHeader(http.StatusBadRequest)
 			return
-		} else if creds.Username == "" {
-			log.Println("Missing username")
+		}
+		if err := validateCredentials(creds); err != nil {
 			w.WriteHeader(http.StatusBadRequest)
-			w.Write([]byte("Missing username"))
-			return
-		} else if creds.Password == "" {
-			log.Println("Missing password")
-			w.WriteHeader(http.StatusBadRequest)
-			w.Write([]byte("Missing password"))
+			_, _ = w.Write([]byte("Invalid credentials"))
 			return
 		}
 		newSession(w, r, creds)
+	} else {
+		w.WriteHeader(http.StatusMethodNotAllowed)
 	}
 }
 
@@ -208,6 +217,7 @@ func getSession(w http.ResponseWriter, r *http.Request) {
 	if user == nil {
 		return
 	}
+	w.Header().Set("Content-Type", "application/json")
 	response := SessionResponse(*user)
 	if err := json.NewEncoder(w).Encode(response); err != nil {
 		log.Println(err)
@@ -216,11 +226,9 @@ func getSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func newSession(w http.ResponseWriter, r *http.Request, creds Credentials) {
-	err := auth(creds)
-	if err != nil {
-		log.Println("Bad password")
+	if err := auth(creds); err != nil {
 		w.WriteHeader(http.StatusUnauthorized)
-		w.Write([]byte("Bad password"))
+		_, _ = w.Write([]byte("Invalid credentials"))
 		return
 	}
 	sessionToken, err := uuid.NewV4()
@@ -231,17 +239,19 @@ func newSession(w http.ResponseWriter, r *http.Request, creds Credentials) {
 	}
 	sessionTokenStr := sessionToken.String()
 	user := GetUser(creds.Username)
-	log.Println("Adding to sessionCache,", creds.Username)
-	err = sessionCache.Put(sessionTokenStr, &user)
-	if err != nil {
+	if err := sessionCache.Put(sessionTokenStr, &user); err != nil {
 		log.Println("Failed to store session token in sessionCache")
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
 	http.SetCookie(w, &http.Cookie{
-		Name:    "session_token",
-		Value:   sessionTokenStr,
-		Expires: time.Now().Add(1800 * time.Second),
+		Name:     "session_token",
+		Value:    sessionTokenStr,
+		Path:     "/",
+		Expires:  time.Now().Add(1800 * time.Second),
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https",
 	})
 }
 
@@ -250,23 +260,15 @@ func GetSession(w http.ResponseWriter, r *http.Request) *UserSession {
 	c, err := r.Cookie("session_token")
 	if err != nil {
 		if err == http.ErrNoCookie {
-			log.Println("session_token is not set")
 			w.WriteHeader(http.StatusUnauthorized)
-			w.Write([]byte("Missing session_token"))
+			_, _ = w.Write([]byte("Missing session_token"))
 			return nil
 		}
-		log.Println("ERROR", err)
 		w.WriteHeader(http.StatusBadRequest)
 		return nil
 	}
-	sessionToken := c.Value
-	user, err := sessionCache.Get(sessionToken)
-	if err != nil {
-		log.Println("ERROR token is invalid", sessionToken)
-		w.WriteHeader(http.StatusUnauthorized)
-		return nil
-	} else if user == nil {
-		log.Println("No user found for token ", sessionToken)
+	user, err := sessionCache.Get(c.Value)
+	if err != nil || user == nil {
 		w.WriteHeader(http.StatusUnauthorized)
 		return nil
 	}
@@ -297,22 +299,23 @@ func rateLimiterMiddleware(handler http.Handler) http.HandlerFunc {
 		case <-time.After(maxTimeToWaitForRateLimiter):
 			// TODO once we add per-session rate limiting we should consider a
 			// different status code for this global rate limiting.
-			w.WriteHeader(429)
+			w.WriteHeader(http.StatusTooManyRequests)
 		}
 	}
 }
 
 // prometheusMiddleware handles the request by passing it to the real
 // handler and creating time series with the request details
-func prometheusMiddleware(handler http.Handler) http.HandlerFunc {
+func prometheusMiddleware(routeLabel string, handler http.Handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
-		sw := statusWriter{ResponseWriter: w}
+		sw := statusWriter{ResponseWriter: w, status: http.StatusOK}
 		handler.ServeHTTP(&sw, r)
 		duration := time.Since(start)
 		serverResponseMetric.WithLabelValues(
-			r.URL.Path, r.Method, fmt.Sprintf("%d", sw.status)).Inc()
-		serverResponseDurationMetric.WithLabelValues(r.URL.Path, r.Method,
+			routeLabel, r.Method, fmt.Sprintf("%d", sw.status)).Inc()
+		serverResponseDurationMetric.WithLabelValues(routeLabel, r.Method,
 			fmt.Sprintf("%d", sw.status)).Observe(duration.Seconds())
 	}
 }
+
